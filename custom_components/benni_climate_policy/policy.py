@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 import hashlib
 import json
 import math
@@ -32,9 +32,8 @@ LUX_REFERENCE = 30000.0
 FEELS_LIKE_DAMPING = 0.5
 FORECAST_WEIGHT = 0.3
 BOOST_ACTIVATION_DELTA = 1.5
-NIGHT_RAMP_LATE_EVENING_TARGET = 23.0
-NIGHT_RAMP_EARLY_NIGHT_TARGET = 22.0
-NIGHT_RAMP_LATE_NIGHT_TARGET = 21.0
+NIGHT_STATES = ("early_night", "late_night", "night")
+NIGHT_BASE_TARGET = 21.0
 
 OPT_SETPOINT_OFF = "setpoint_off"
 OPT_SETPOINT_SPAR = "setpoint_spar"
@@ -753,16 +752,6 @@ def evaluate_room_comfort(room_temperature: float | None, room_humidity: float |
     return RoomComfort("angenehm", reason, quality, round(perceived, 1))
 
 
-def night_ramp_target(day_state: str | None) -> float | None:
-    if day_state == "late_evening":
-        return NIGHT_RAMP_LATE_EVENING_TARGET
-    if day_state == "early_night":
-        return NIGHT_RAMP_EARLY_NIGHT_TARGET
-    if day_state == "late_night":
-        return NIGHT_RAMP_LATE_NIGHT_TARGET
-    return None
-
-
 def policy_visibility_snapshot(
     month: int,
     effective_temperature: float | None,
@@ -881,10 +870,9 @@ def decide_zone(
     month = now.month
     teff = effective.effective_temperature
 
-    bio = _context_value(ctx, "bio_state", "sleep")
-    presence_band = _context_value(ctx, "presence_band", "far")
+    bio = _context_value(ctx, "bio_state", "awake")
+    presence_band = _context_value(ctx, "presence_band", "home")
     transition = _context_value(ctx, "presence_transition", "none")
-    activity = _context_value(ctx, "activity_state", "idle")
     day_state = _context_value(ctx, "day_state", "late_night")
     preheat = _to_bool(ctx.presence_preheat_active.value)
 
@@ -908,10 +896,6 @@ def decide_zone(
         profile = "off"
         reason = f"bio_{bio}_forces_off"
         path.append(reason)
-    elif any(w.blocks_heating for w in zone_input.windows):
-        profile = "off"
-        reason = "window_blocks_heating"
-        path.append(reason)
     elif presence_band == "far":
         profile = "off"
         reason = "presence_far_forces_off"
@@ -921,54 +905,35 @@ def decide_zone(
         reason = "passing_through_blocks_preheat"
         path.append(reason)
     else:
-        wake_value = ctx.planned_wakeup_time.value
-        if isinstance(wake_value, datetime) and now >= wake_value - timedelta(hours=8):
+        thresholds = threshold_for_month_config(month, tuning)
+        if teff is not None and teff >= float(cast(float, thresholds["off"])):
             profile = "off"
-            reason = "dynamic_wakeup_cutoff"
-            path.append(reason)
-        elif activity == "free_time" and day_state == "early_night" and month not in SUMMER_MONTHS:
-            profile = "komfort"
-            reason = "free_time_early_night_holds_comfort"
-            target_override = NIGHT_RAMP_EARLY_NIGHT_TARGET
-            path.append(reason)
-        elif day_state in ("late_evening", "early_night", "late_night", "night") and month not in SUMMER_MONTHS:
-            if day_state == "night":
-                profile = "spar"
-                reason = "night_hard_spar"
-            else:
-                target_override = night_ramp_target(day_state)
-                profile = "spar" if target_override == NIGHT_RAMP_LATE_NIGHT_TARGET else "komfort"
-                reason = f"night_temperature_ramp_{day_state}"
-            path.append(reason)
+            reason = "effective_temperature_above_off_threshold"
+        elif day_state in NIGHT_STATES:
+            reason = "night_base_warmth"
+            target_override = NIGHT_BASE_TARGET
+        elif teff is None:
+            reason = "effective_temperature_missing_spar"
+        elif month in SUMMER_MONTHS:
+            reason = "summer_june_july_august_only_off_or_spar"
+        elif thresholds["comfort"] is None or teff > float(thresholds["comfort"]):
+            reason = "effective_temperature_in_spar_band"
         else:
-            thresholds = threshold_for_month_config(month, tuning)
-            if teff is None:
-                profile = "spar"
-                reason = "effective_temperature_missing_spar"
-            elif teff >= float(cast(float, thresholds["off"])):
-                profile = "off"
-                reason = "effective_temperature_above_off_threshold"
-            elif month in SUMMER_MONTHS:
-                profile = "spar"
-                reason = "summer_june_july_august_only_off_or_spar"
-            elif thresholds["comfort"] is None or teff > float(thresholds["comfort"]):
-                profile = "spar"
-                reason = "effective_temperature_in_spar_band"
-            else:
-                profile = "komfort"
-                reason = "effective_temperature_in_comfort_band"
-                boost_threshold = thresholds["boost"]
-                comfort_target = setpoint_for("komfort", teff, tuning)
-                room_temp = zone_input.room_temperature
-                if (
-                    boost_threshold is not None
-                    and teff <= float(boost_threshold)
-                    and room_temp is not None
-                    and room_temp <= comfort_target - tuning.boost_activation_delta
-                ):
-                    profile = "boost"
-                    reason = "boost_threshold_and_room_delta"
-            path.append(reason)
+            profile = "komfort"
+            reason = "effective_temperature_in_comfort_band"
+            boost_threshold = thresholds["boost"]
+            comfort_target = setpoint_for("komfort", teff, tuning)
+            room_temp = zone_input.room_temperature
+            if (
+                day_state != "late_evening"
+                and boost_threshold is not None
+                and teff <= float(boost_threshold)
+                and room_temp is not None
+                and room_temp <= comfort_target - tuning.boost_activation_delta
+            ):
+                profile = "boost"
+                reason = "boost_threshold_and_room_delta"
+        path.append(reason)
 
         if preheat and presence_band == "preheat" and profile in ("komfort", "boost"):
             profile = "spar"
@@ -1013,6 +978,22 @@ def decide_zone(
         heat_demand = False
         indoor_reason = "candidate_profile_off"
 
+    # Evaluate demand even behind a window block. A real stop during airing
+    # must survive closing, but airing alone must never create or erase demand.
+    window_blocked = any(w.blocks_heating for w in zone_input.windows)
+    preserve_demand = profile != "off" and (
+        window_blocked or zone_input.room_temperature is None
+        or (teff is None and day_state not in NIGHT_STATES)
+    )
+    if window_blocked and bio not in ("sleep", "waking"):
+        profile = allowed_profile = "off"
+        reason = allowed_reason = "window_blocks_heating"
+        path = [reason]
+        heat_demand = False
+        indoor_reason = "candidate_profile_off"
+        indoor_rule = None
+        target_override = None
+
     policy_target = target_override if target_override is not None else setpoint_for(profile, teff, tuning)
     slab = floor_slab_delta or floor_slab_delta_for_month_breakdown(month, tuning)
     target = thermostat_target_for(policy_target, profile, slab.current)
@@ -1023,7 +1004,8 @@ def decide_zone(
     if effective.input_quality != "ok":
         quality = effective.input_quality
     if teff is None:
-        blockers.append("effective_temperature_missing")
+        if day_state not in NIGHT_STATES:
+            blockers.append("effective_temperature_missing")
         quality = "missing"
 
     return ZonePlan(
@@ -1055,6 +1037,8 @@ def decide_zone(
         last_calculated=now.isoformat(),
         apply_block_reason=", ".join(blockers) if blockers else "none",
         policy_config_hash=tuning.signature,
+        day_state=day_state,
+        preserve_demand=preserve_demand,
     )
 
 

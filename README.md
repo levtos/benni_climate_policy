@@ -1,6 +1,6 @@
-![VESTA](brand/logos/logo-256.png)
+![Benni Climate Policy](brand/logos/logo-256.png)
 
-# benni_climate_policy
+# Benni Climate Policy
 
 Eigenstaendige HACS-Custom-Integration fuer Bennis Klima-Policy.
 
@@ -64,6 +64,6 @@ Alte `*_combined` Feels-like-Sensoren sind ebenfalls nur Migration/Referenz und
 keine finale Runtime-Abhaengigkeit.
 
 
-## Unicorn Station branding
+## Symbol
 
-**VESTA** is the product brand. See [asset provenance and HA display conventions](brand/README.md). Technical identities and behavior remain unchanged.
+[Benni Climate Policy](brand/README.md) verwendet in Home Assistant und HACS das Symbol ohne Schriftzug.
