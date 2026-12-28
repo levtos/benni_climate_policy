@@ -171,12 +171,14 @@ def test_disabled_spar_to_comfort_does_not_start_boost(disabled):
     assert not any(coord._boost_reason.values())
 
 
-def test_disabled_pre_night_trigger_preserves_ramp(disabled):
+def test_disabled_boost_preserves_night_base_warmth(disabled):
     now, tuning = disabled
     coord = coordinator()
     ctx, zone_inputs = context(day_state="early_night"), inputs()
     plans = regular_plans(zone_inputs, ctx, now, tuning)
-    assert {p.profile for p in plans.values()} == {"komfort"}
+    assert {p.profile for p in plans.values()} == {"spar"}
+    assert {p.raw_target_temperature for p in plans.values()} == {21.0}
+    assert {p.reason for p in plans.values()} == {"night_base_warmth"}
     result = process(coord, plans, zone_inputs, ctx, now, tuning)
     assert result == plans
     assert not any(coord._boost_until.values())
@@ -204,7 +206,7 @@ def test_disabled_boost_clears_timer_and_hysteresis_without_promoting_plan(disab
 
 
 @pytest.mark.parametrize("month,options", [(1, {}), (10, {}), (9, {"threshold_early_autumn_boost_disabled": False})])
-@pytest.mark.parametrize("trigger,teff,duration", [("transition", 8, 45), ("pre-night", 0, 15), ("policy", 0, 45)])
+@pytest.mark.parametrize("trigger,teff,duration", [("transition", 8, 45), ("pre-night", 0, None), ("policy", 0, 45)])
 def test_enabled_band_preserves_boost_triggers(month, options, trigger, teff, duration):
     now = datetime(2026, month, 9, 12)
     tuning = policy_tuning_from_options(options)
@@ -218,7 +220,14 @@ def test_enabled_band_preserves_boost_triggers(month, options, trigger, teff, du
     plans = regular_plans(zone_inputs, ctx, now, tuning, teff)
     # Test the manager trigger directly; colder-profile hysteresis is independently unchanged.
     coord._apply_stateful_boosts(plans, zone_inputs, ctx, now, tuning)
-    expected_reason = {"transition": "boost_transition_to_comfort_room_delta", "pre-night": "pre_night_thermal_boost", "policy": "boost_threshold_and_room_delta"}[trigger]
+    if trigger == "pre-night":
+        assert {p.profile for p in plans.values()} == {"spar"}
+        assert {p.reason for p in plans.values()} == {"night_base_warmth"}
+        assert {p.raw_target_temperature for p in plans.values()} == {21.0}
+        assert not any(coord._boost_until.values())
+        assert not any(coord._boost_reason.values())
+        return
+    expected_reason = {"transition": "boost_transition_to_comfort_room_delta", "policy": "boost_threshold_and_room_delta"}[trigger]
     for z in HEATING_ZONES:
         assert plans[z].profile == "boost"
         assert plans[z].reason == expected_reason

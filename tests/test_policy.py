@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+import pytest
+
 from custom_components.benni_climate_policy.models import (
     ClimateContextSnapshot,
     EffectiveTemperatureBreakdown,
@@ -246,34 +248,87 @@ def test_unknown_and_unavailable_master_openings_remain_fail_safe():
         assert window_state_from_master_value(value).blocks_heating is True
 
 
-def test_free_time_early_night_holds_comfort_outside_summer():
+def test_free_time_early_night_uses_base_warmth_outside_summer():
     plan = decide_zone(zone(), ctx(activity="free_time", day_state="early_night"), eff(14), datetime(2026, 10, 1, 21))
-    assert plan.profile == "komfort"
-    assert plan.raw_target_temperature == 22.0
-    assert plan.target_temperature == 23.0
+    assert plan.profile == "spar"
+    assert plan.reason == "night_base_warmth"
+    assert plan.raw_target_temperature == 21.0
+    assert plan.target_temperature == 22.0
 
 
-def test_night_temperature_ramp_targets():
+def test_late_evening_uses_day_thresholds_then_fixed_night_target():
     late_evening = decide_zone(zone(), ctx(day_state="late_evening"), eff(14), datetime(2026, 10, 1, 21))
-    early_night = decide_zone(zone(), ctx(day_state="early_night"), eff(14), datetime(2026, 10, 1, 22))
-    late_night = decide_zone(zone(), ctx(day_state="late_night"), eff(14), datetime(2026, 10, 2, 1))
-
-    assert late_evening.profile == "komfort"
-    assert late_evening.raw_target_temperature == 23.0
-    assert late_evening.target_temperature == 24.0
-    assert early_night.profile == "komfort"
-    assert early_night.raw_target_temperature == 22.0
-    assert early_night.target_temperature == 23.0
-    assert late_night.profile == "spar"
-    assert late_night.raw_target_temperature == 21.0
-    assert late_night.target_temperature == 22.0
+    assert late_evening.profile == "spar"
+    assert late_evening.reason == "effective_temperature_in_spar_band"
+    assert late_evening.raw_target_temperature == 21.0
+    assert late_evening.target_temperature == 22.0
+    for phase in ("early_night", "late_night", "night"):
+        plan = decide_zone(zone(), ctx(day_state=phase), eff(14), datetime(2026, 10, 2, 1))
+        assert plan.profile == "spar"
+        assert plan.reason == "night_base_warmth"
+        assert plan.raw_target_temperature == 21.0
+        assert plan.target_temperature == 22.0
 
 
-def test_dynamic_wakeup_cutoff_forces_off():
-    now = datetime(2026, 1, 1, 22)
-    plan = decide_zone(zone(), ctx(wakeup=now + timedelta(hours=7, minutes=59)), eff(0), now)
-    assert plan.profile == "off"
-    assert plan.reason == "dynamic_wakeup_cutoff"
+def test_planned_wakeup_does_not_cut_off_daytime_heat():
+    now = datetime(2026, 12, 28, 7, 40)
+    wakeup = now + timedelta(minutes=50)
+    plan = decide_zone(zone(), ctx(day_state="early_morning", wakeup=wakeup), eff(4.8), now)
+    assert plan.profile == "boost"
+    assert plan.reason == "boost_threshold_and_room_delta"
+    assert plan.heat_demand is True
+
+
+@pytest.mark.parametrize("phase", ["early_night", "late_night", "night"])
+@pytest.mark.parametrize("activity", ["idle", "free_time"])
+@pytest.mark.parametrize("outdoor", [4, None])
+def test_awake_before_wakeup_gets_fixed_night_heat(phase, activity, outdoor):
+    now = datetime(2026, 12, 28, 1)
+    context = ctx(day_state=phase, activity=activity, wakeup=now.replace(hour=8, minute=30))
+    tuning = policy_tuning_from_options({OPT_SETPOINT_SPAR: 19.0})
+    plan = decide_zone(zone(), context, eff(outdoor), now, tuning=tuning)
+    assert (plan.profile, plan.raw_target_temperature, plan.reason) == ("spar", 21.0, "night_base_warmth")
+    assert plan.target_temperature == 21.0 + plan.floor_slab_delta
+    assert not plan.is_boost_active and not plan.apply_blocked
+    assert (plan.indoor_heat_on_below, plan.indoor_heat_off_at) == (20.3, 22.0)
+
+
+@pytest.mark.parametrize("month,limit", enumerate([15.5, 15.5, 16, 17, 18.5, 19.5, 19.5, 19.5, 18.5, 17, 16, 15.5], 1))
+def test_night_obeys_each_months_off_threshold(month, limit):
+    now = datetime(2026, month, 1, 1)
+    context = ctx(day_state="night")
+    assert decide_zone(zone(), context, eff(limit - 0.1), now).reason == "night_base_warmth"
+    plan = decide_zone(zone(), context, eff(limit), now)
+    assert (plan.profile, plan.reason) == ("off", "effective_temperature_above_off_threshold")
+
+
+@pytest.mark.parametrize("phase", ["late_evening", "night"])
+def test_mild_december_evening_and_night_do_not_heat(phase):
+    plan = decide_zone(zone(), ctx(day_state=phase), eff(16), datetime(2026, 12, 28, 22))
+    assert (plan.profile, plan.reason) == ("off", "effective_temperature_above_off_threshold")
+
+
+def test_cold_late_evening_caps_at_comfort():
+    plan = decide_zone(zone(room_temperature=21), ctx(day_state="late_evening"), eff(4), datetime(2026, 12, 28, 22))
+    assert plan.profile == plan.allowed_profile == "komfort"
+    assert not plan.is_boost_active
+    assert plan.raw_target_temperature == setpoint_for("komfort", 4)
+
+
+@pytest.mark.parametrize("temperature", [22.0, 22.4])
+def test_night_stops_when_room_warm(temperature):
+    plan = decide_zone(zone(room_temperature=temperature), ctx(day_state="late_night"), eff(4), datetime(2026, 12, 28, 2))
+    assert plan.profile == "off" and plan.heat_demand is False
+    assert plan.indoor_heat_demand_reason == "room_temperature_above_heat_off_at"
+
+
+@pytest.mark.parametrize("unknown", [None, "unknown", "unavailable", ""])
+@pytest.mark.parametrize("field", ["bio", "band"])
+def test_missing_context_uses_awake_home_defaults(unknown, field):
+    now = datetime(2026, 12, 28, 12)
+    plan = decide_zone(zone(), ctx(**{field: unknown}), eff(8), now)
+    assert plan.profile == "komfort"
+    assert plan.reason == "effective_temperature_in_comfort_band"
 
 
 def test_missing_thermostat_blocks_apply_but_still_calculates_plan():

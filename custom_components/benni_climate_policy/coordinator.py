@@ -77,6 +77,7 @@ from .models import (
 )
 from .options import apply_cooldown_seconds_from_config
 from .policy import (
+    NIGHT_STATES,
     decide_zone,
     dynamic_floor_slab_delta,
     effective_outdoor_temperature,
@@ -98,7 +99,6 @@ _LOGGER = logging.getLogger(__name__)
 EVALUATE_DEBOUNCE_SECONDS = 2
 LAST_KNOWN_VALUE_TTL_SECONDS = 2 * 60 * 60
 BOOST_STANDARD_DURATION = timedelta(minutes=45)
-BOOST_PRE_NIGHT_DURATION = timedelta(minutes=15)
 BATH_FAN_USAGE_HOLD_DURATION = timedelta(minutes=30)
 HEAT_STRENGTH = {"off": 0, "protection": 0, "spar": 1, "grundwaerme": 1, "komfort": 2, "boost": 3}
 IMMEDIATE_DECISION_REASONS = {
@@ -107,17 +107,12 @@ IMMEDIATE_DECISION_REASONS = {
     "window_blocks_heating",
     "presence_far_forces_off",
     "passing_through_blocks_preheat",
-    "dynamic_wakeup_cutoff",
     "room_temperature_above_target_no_heating",
     "living_area_temperature_above_target_no_heating",
     "bath_temperature_above_target_no_heating",
     "no_heat_demand",
     "presence_preheat_caps_to_spar",
-    "free_time_early_night_holds_comfort",
-    "night_temperature_ramp_late_evening",
-    "night_temperature_ramp_early_night",
-    "night_temperature_ramp_late_night",
-    "night_hard_spar",
+    "night_base_warmth",
 }
 
 OPENING_ATTRIBUTE_BY_KEY = {
@@ -259,7 +254,7 @@ class ClimatePolicyCoordinator:
         self._zone_hysteresis_pending: dict[str, tuple[str, str, datetime]] = {}
         self._boost_until: dict[str, datetime | None] = {zone: None for zone in HEATING_ZONES}
         self._boost_reason: dict[str, str | None] = {zone: None for zone in HEATING_ZONES}
-        self._last_day_state: str | None = None
+        self._window_paused: set[str] = set()
         self._last_bathroom_humidity_sample: tuple[float, datetime] | None = None
         self._bath_fan_usage_hold_until: datetime | None = None
         self._floor_slab_daily_samples: dict[str, float] = {}
@@ -534,13 +529,16 @@ class ClimatePolicyCoordinator:
         }
 
     @property
+    def _external_ready(self) -> bool:
+        return self._state(CONF_SYSTEM_READY) not in ("off", "false", "False", "unknown", "unavailable", "")
+
+    @property
     def system_ready(self) -> bool:
-        external = self._state(CONF_SYSTEM_READY)
-        if external in ("off", "false", "False", "unknown", "unavailable", ""):
-            return False
-        if self.decision is None:
-            return False
-        return self.decision.effective_temperature.effective_temperature is not None
+        return (
+            self._external_ready
+            and self.decision is not None
+            and self.decision.effective_temperature.effective_temperature is not None
+        )
 
     @property
     def apply_ready(self) -> bool:
@@ -656,14 +654,23 @@ class ClimatePolicyCoordinator:
             tuning=bath_tuning,
         )
         self._diffuser_run_started_at = self.bathroom_diffuser_plan.run_started_at
-        self._last_day_state = _state_value(context.day_state.value)
-        self.decision = ClimateDecision(context, effective, plans, now, self.system_ready)
+        for zone, plan in plans.items():
+            if plan.profile == "off" and not plan.preserve_demand:
+                self._window_paused.discard(zone)
+            last_applied = self.last_apply_at.get(zone)
+            if last_applied is not None:
+                plan.last_applied = last_applied.isoformat()
+        ready = self._external_ready and effective.effective_temperature is not None
+        self.decision = ClimateDecision(context, effective, plans, now, ready)
         self.last_evaluate_duration_ms = round((time.perf_counter() - evaluate_started) * 1000, 2)
         self.evaluate_duration_samples_ms.append(self.last_evaluate_duration_ms)
         self.evaluate_duration_samples_ms = self.evaluate_duration_samples_ms[-100:]
-        self._notify()
+        # Apply owns the final notification, including a manual refresh.
+        # The entities compare that final payload with their last publication.
         if auto_apply and self.apply_active:
             await self.async_apply(manual=False, dry_run=False, refresh=False)
+        elif reason != "apply_refresh_before_execute":
+            self._notify()
         return self.decision
 
     def _record_floor_slab_daily_sample(self, now: datetime, real_temperature: float | None) -> None:
@@ -829,6 +836,11 @@ class ClimatePolicyCoordinator:
         room_temperature: float | None,
     ) -> ZonePlan:
         previous = self._zone_profile_state.get(zone)
+        if plan.day_state in ("late_evening", "early_night", "late_night", "night") and (
+            previous == "boost" or plan.reason == "effective_temperature_above_off_threshold"
+        ):
+            self._zone_hysteresis_pending.pop(zone, None)
+            return plan
         if zone in HEATING_ZONES and previous == "boost" and threshold_for_month_config(now.month, tuning)["boost"] is None:
             self._zone_hysteresis_pending.pop(zone, None)
             return plan
@@ -896,20 +908,15 @@ class ClimatePolicyCoordinator:
         now: datetime,
         tuning: Any,
     ) -> None:
-        if threshold_for_month_config(now.month, tuning)["boost"] is None:
+        day_state = _state_value(context.day_state.value)
+        if (
+            day_state in (None, "late_evening", "early_night", "late_night", "night")
+            or threshold_for_month_config(now.month, tuning)["boost"] is None
+        ):
             for zone_id in HEATING_ZONES:
                 self._boost_until[zone_id] = None
                 self._boost_reason[zone_id] = None
             return
-        day_state = _state_value(context.day_state.value)
-        bio = _state_value(context.bio_state.value)
-        presence_band = _state_value(context.presence_band.value)
-        pre_night_trigger = (
-            day_state == "early_night"
-            and self._last_day_state != "early_night"
-            and bio == "awake"
-            and presence_band in ("home", "near")
-        )
         for zone_id in HEATING_ZONES:
             plan = plans[zone_id]
             if plan.profile == "off":
@@ -951,12 +958,8 @@ class ClimatePolicyCoordinator:
                 continue
 
             start_reason: str | None = None
-            duration = BOOST_STANDARD_DURATION
             teff = plan.effective_outdoor_temperature
-            if pre_night_trigger and teff is not None and teff <= 5 and plan.profile in ("komfort", "boost"):
-                start_reason = "pre_night_thermal_boost"
-                duration = BOOST_PRE_NIGHT_DURATION
-            elif plan.profile == "boost":
+            if plan.profile == "boost":
                 start_reason = plan.reason
             elif self._zone_profile_state.get(zone_id) in ("off", "spar") and plan.profile == "komfort":
                 room_temp = zone_inputs[zone_id].room_temperature
@@ -966,7 +969,7 @@ class ClimatePolicyCoordinator:
 
             if start_reason is None:
                 continue
-            until = now + duration
+            until = now + BOOST_STANDARD_DURATION
             self._boost_until[zone_id] = until
             self._boost_reason[zone_id] = start_reason
             plans[zone_id] = self._boosted_plan(plan, now, until, start_reason, tuning)
@@ -974,6 +977,8 @@ class ClimatePolicyCoordinator:
     def _commit_zone_profiles(self, plans: dict[str, ZonePlan]) -> None:
         for zone_id in (*HEATING_ZONES, ZONE_BATHROOM):
             plan = plans[zone_id]
+            if zone_id in HEATING_ZONES and plan.preserve_demand:
+                continue
             self._zone_profile_state[zone_id] = plan.profile
             self._zone_profile_reason[zone_id] = plan.reason
 
@@ -1078,17 +1083,21 @@ class ClimatePolicyCoordinator:
                 continue
             target = self.config.get(CONF_ZONE_THERMOSTAT.format(zone=zone_id))
             target_state = self.hass.states.get(target).state if target and self.hass.states.get(target) else None
+            night_fallback = zone_id in HEATING_ZONES and plan.day_state in NIGHT_STATES
+            resume = zone_id in self._window_paused and plan.profile != "off"
             gate = ApplyGateState(
                 apply_active=self.apply_active,
                 manual=manual,
                 dry_run=dry_run,
-                system_ready=self.system_ready,
+                # Only living-area night plans work without an outdoor value.
+                system_ready=self._external_ready if night_fallback else self.system_ready,
                 startup_ready=self.startup_ready,
                 cooldown_seconds=self.cooldown_seconds,
                 now=now,
                 target_state=target_state,
                 last_applied_hash=self.last_applied_hash.get(zone_id),
-                last_apply_at=self.last_apply_at.get(zone_id),
+                # A window safety stop must not delay resuming the interrupted heat.
+                last_apply_at=None if resume else self.last_apply_at.get(zone_id),
             )
             apply_specs.append((plan, target, gate))
 
@@ -1139,6 +1148,15 @@ class ClimatePolicyCoordinator:
                         plan.apply_status = action.status
                         plan.apply_block_reason = action.reason
                 if action.status == "applied":
+                    if action.zone in HEATING_ZONES and plan:
+                        if (
+                            plan.reason == "window_blocks_heating"
+                            and plan.preserve_demand
+                            and self._zone_profile_state.get(action.zone) not in (None, "off")
+                        ):
+                            self._window_paused.add(action.zone)
+                        else:
+                            self._window_paused.discard(action.zone)
                     self.last_applied_hash[action.zone] = action.plan_hash
                     self.last_apply_at[action.zone] = now
                     if action.zone == "bathroom_fan":

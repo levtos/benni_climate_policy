@@ -174,6 +174,9 @@ class ZonePlan:
     apply_status: str = "pending"
     apply_block_reason: str = "none"
     policy_config_hash: str | None = None
+    # Internal state for the living-area coordinator, independent of the actuator.
+    day_state: str | None = None
+    preserve_demand: bool = False
 
     @property
     def plan_hash(self) -> str:

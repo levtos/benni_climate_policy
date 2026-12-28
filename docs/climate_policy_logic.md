@@ -29,6 +29,45 @@ wenn die Policy `spar` freigibt und ein gueltiger aktueller Raumwert
 unter `heat_on_below` liegt. Die Aussenhysterese verzoegert diesen Wechsel
 nicht. Fenster-, Schlaf- und Anwesenheitssperren haben weiterhin Vorrang.
 
+## Wohnzimmer und Küche ab 0.1.15
+
+Die [Entscheidung in #41](https://github.com/Levtos/benni_climate_policy/issues/41)
+richtet die Heizung nach Tagesphase und Bedarf. Die geplante Weckzeit bleibt
+als Information verfügbar. Sie schaltet die Heizung zu keiner Uhrzeit ab.
+
+Schlaf und die bisherige Phase `waking`, gesperrte Öffnungen, große Entfernung
+und Durchfahrt beim Vorheizen haben Vorrang. Ein unbekannter Wachzustand
+zählt wie wach, unbekannte Anwesenheit wie zuhause. Offene, gekippte oder
+unbekannte Fenster sperren weiterhin sofort.
+
+| Tagesphase | Freigabe bei wachem Zustand |
+|---|---|
+| Morgen bis Abend | Bisherige Tagesregel mit saisonalen Grenzen und Boost |
+| `late_evening` | Tagesregel bis höchstens Komfort. Ein laufender Boost endet. |
+| `early_night`, `late_night`, `night` | `spar` mit festem Raumziel 21,0 °C und Grund `night_base_warmth`, auch bei `free_time` |
+
+Die Abendrampe und der Boost beim Übergang in die Nacht entfallen. Ab der
+Aus-Grenze des Monats gilt auch am späten Abend und nachts sofort `off`
+mit `effective_temperature_above_off_threshold`. Im Winter sind das
+standardmäßig 15,5 °C effektive Außentemperatur. Fehlt der Außenwert,
+bleibt die Grundwärme nachts für beide Wohnzonen möglich. Die externe
+Systemfreigabe und die Startwartezeit gelten weiter.
+
+Für `spar` beginnt der Bedarf standardmäßig unter 20,3 °C und endet ab
+22,0 °C. Dazwischen zählt der letzte Bedarf. Ohne Merker nach einem Neustart
+ist Heizen zulässig (`indoor_hysteresis_initial_allows_heat`). Der
+Bodenaufschlag erhöht weiterhin nur den Thermostatwert.
+
+Eine Fenstersperre oder eine noch fehlende Messung beim Start setzt keinen
+neuen Bedarf. Beim Schließen kann die durch das Fenster unterbrochene
+Heizung sofort fortfahren, auch innerhalb der üblichen Wartezeit nach einem
+Schaltbefehl. Schlaf, Abwesenheit in der Ferne, erreichte Abschalttemperatur
+oder die Außengrenze beenden den Bedarf auch während des Lüftens.
+
+Bei einer Berechnung mit anschließender Ausführung erhalten die Sensoren
+erst das Endergebnis einschließlich Ausführungsstatus und Sperrgrund.
+Sie schreiben nur geänderte Zustände oder Attribute.
+
 ## Zieltemperaturen
 
 ### Bad: Legacy-Hotfix v0.1.13
